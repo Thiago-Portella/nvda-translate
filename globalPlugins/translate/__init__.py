@@ -20,6 +20,7 @@ import openai_api
 import gemini_api
 import bing_api
 import openrouter_api
+from . import local_server
 import addonHandler, languageHandler
 
 addonHandler.initTranslation()
@@ -53,6 +54,7 @@ config.conf.spec["translate"] = {
 	"openrouterApiKey": 'string(default="")',
 	"openrouterModel": 'string(default="deepseek/deepseek-chat")',
 	"openrouterModelsList": 'string(default="deepseek/deepseek-chat,google/gemini-2.5-flash")',
+	"localServerUrl": 'string(default="http://127.0.0.1:11888/v1/translate")',
 	"localTargetLang": 'string(default="")',
 	"timeout": 'integer(default=5, min=1, max=30)',
 	"localModelId": 'string(default="")',
@@ -134,7 +136,8 @@ def _execute_engine_translation(text, source_lang="auto"):
                 model = config.conf["translate"]["openrouterModel"]
                 return openrouter_api.translate(text, target_lang, api_key, model=model, timeout=timeout)
         elif engine == ENGINE_LOCAL:
-                return mtranslate.translate(text, target_lang, from_language=source_lang, timeout=timeout)
+                url = config.conf["translate"]["localServerUrl"]
+                return local_server.translate(text, target_lang, from_language=source_lang, url=url, timeout=timeout)
         else:
                 return mtranslate.translate(text, target_lang, from_language=source_lang, timeout=timeout)
 
@@ -411,6 +414,7 @@ class TranslateSettingsPanel(gui.settingsDialogs.SettingsPanel):
 
 	_ENGINE_CHOICES = [
 		(ENGINE_GOOGLE, "Google Translate"),
+		(ENGINE_LOCAL, _("Local Translate Server")),
 		(ENGINE_LINGVA, "Lingva Translate"),
 		(ENGINE_LIBRETRANSLATE, "LibreTranslate"),
 		(ENGINE_DEEPL, "DeepL Translate"),
@@ -432,6 +436,16 @@ class TranslateSettingsPanel(gui.settingsDialogs.SettingsPanel):
 		idx = next((i for i, (eid, _) in enumerate(self._ENGINE_CHOICES) if eid == engine), 0)
 		self.engineChoice.SetSelection(idx)
 		self.engineChoice.Bind(wx.EVT_CHOICE, self.onEngineChange)
+
+		self.localServerUrl = sHelper.addLabeledControl(
+			_("Local Server URL:"),
+			wx.TextCtrl
+		)
+		self.localServerUrl.SetValue(config.conf["translate"]["localServerUrl"])
+
+		self.testLocalServerBtn = wx.Button(self, label=_("Test Local Server"))
+		self.testLocalServerBtn.Bind(wx.EVT_BUTTON, self.onTestLocalServer)
+		sHelper.sizer.Add(self.testLocalServerBtn)
 
 		self.lingvaUrl = sHelper.addLabeledControl(
 			_("Lingva Translate &instance URL:"),
@@ -587,10 +601,48 @@ class TranslateSettingsPanel(gui.settingsDialogs.SettingsPanel):
 	def onEngineChange(self, evt):
 		self._updateFieldsVisibility()
 
+	def onTestLocalServer(self, evt):
+		url = self.localServerUrl.GetValue().strip()
+		self.testLocalServerBtn.Disable()
+		self.testLocalServerBtn.SetLabel(_("Testing..."))
+
+		def run():
+			ok, detail = local_server.check_health(url)
+			wx.CallAfter(self.onTestLocalServerDone, ok, detail)
+
+		threading.Thread(target=run, daemon=True).start()
+
+	def onTestLocalServerDone(self, ok, detail):
+		if not self or not getattr(self, "testLocalServerBtn", None):
+			return
+		current_engine = None
+		if getattr(self, "engineChoice", None):
+			sel = self.engineChoice.GetSelection()
+			if 0 <= sel < len(self._ENGINE_CHOICES):
+				current_engine = self._ENGINE_CHOICES[sel][0]
+		self.testLocalServerBtn.Enable(current_engine == ENGINE_LOCAL)
+		self.testLocalServerBtn.SetLabel(_("Test Local Server"))
+		if ok:
+			gui.messageBox(
+				_("Local Translate Server is online: {detail}").format(detail=detail),
+				_("Success"),
+				style=wx.OK | wx.ICON_INFORMATION
+			)
+		else:
+			gui.messageBox(
+				_("Local Translate Server is unreachable: {detail}").format(detail=detail),
+				_("Error"),
+				style=wx.OK | wx.ICON_ERROR
+			)
+
 	def _updateFieldsVisibility(self):
 		if not all(hasattr(self, attr) for attr in ("engineChoice", "lingvaUrl", "libreTranslateUrl", "libreTranslateApiKey", "targetLangChoice")):
 			return
 		engineId = self._ENGINE_CHOICES[self.engineChoice.GetSelection()][0]
+		if hasattr(self, "localServerUrl"):
+			self.localServerUrl.Enable(engineId == ENGINE_LOCAL)
+		if hasattr(self, "testLocalServerBtn"):
+			self.testLocalServerBtn.Enable(engineId == ENGINE_LOCAL)
 		self.lingvaUrl.Enable(engineId == ENGINE_LINGVA)
 		self.libreTranslateUrl.Enable(engineId == ENGINE_LIBRETRANSLATE)
 		self.libreTranslateApiKey.Enable(engineId == ENGINE_LIBRETRANSLATE)
@@ -774,9 +826,29 @@ class TranslateSettingsPanel(gui.settingsDialogs.SettingsPanel):
 			style=wx.OK | wx.ICON_ERROR
 		)
 
+	def isValid(self):
+		if hasattr(self, "localServerUrl"):
+			raw_url = self.localServerUrl.GetValue()
+			try:
+				local_server.normalize_endpoint_url(raw_url)
+			except ValueError as exc:
+				gui.messageBox(
+					_("Invalid Local Server URL: {error}").format(error=exc),
+					_("Error"),
+					style=wx.OK | wx.ICON_ERROR
+				)
+				return False
+		return True
+
 	def onSave(self):
 		engineId = self._ENGINE_CHOICES[self.engineChoice.GetSelection()][0]
 		config.conf["translate"]["engine"] = engineId
+		if hasattr(self, "localServerUrl"):
+			raw_url = self.localServerUrl.GetValue()
+			try:
+				config.conf["translate"]["localServerUrl"] = local_server.normalize_endpoint_url(raw_url)
+			except ValueError as exc:
+				logHandler.log.warning("Refusing to persist invalid Local Server URL: %s" % exc)
 		config.conf["translate"]["lingvaUrl"] = self.lingvaUrl.GetValue()
 		config.conf["translate"]["libretranslateUrl"] = self.libreTranslateUrl.GetValue()
 		config.conf["translate"]["libretranslateApiKey"] = self.libreTranslateApiKey.GetValue()
@@ -898,9 +970,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                                 import speech.sayAll as speech_sayAll
                                 if speech_sayAll.SayAllHandler is not None:
                                         speech_sayAll.SayAllHandler.speechWithoutPausesInstance.speak = _nvdaSpeak
-                        except Exception:
-                                pass
+                        except Exception as e:
+                                logHandler.log.debug("Failed to restore sayAll speak hook: %s" % e)
                 self._autoSaveRunning = False
+                local_server.close_connections()
                 self.saveLocalCache()
                 gui.settingsDialogs.NVDASettingsDialog.categoryClasses.remove(TranslateSettingsPanel)
         def loadLocalCache(self):
@@ -920,7 +993,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                                 appName = m.group(1)
                                 try:
                                         cacheFile = codecs.open(os.path.join(path, entry), "r", "utf-8")
-                                except:
+                                except Exception as e:
+                                        logHandler.log.debug("Failed to open cache file %s: %s" % (entry, e))
                                         continue
                                 try:
                                         values = json.load(cacheFile)
@@ -948,8 +1022,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                                         if os.path.exists(file):
                                                 try:
                                                         os.unlink(file)
-                                                except Exception:
-                                                        pass
+                                                except Exception as e:
+                                                        logHandler.log.debug("Failed to remove empty cache file %s: %s" % (file, e))
                                         continue
 
                                 cacheFile = codecs.open(file, "w", "utf-8")

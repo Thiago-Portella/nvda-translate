@@ -30,14 +30,26 @@ class DummyLogHandler:
 dummy_log_handler = DummyLogHandler()
 
 # Insert dummy modules into sys.modules
+class _DummyGlobalPlugin:
+    pass
+
+class _DummySettingsPanel:
+    pass
+
+dummy_gph = MagicMock()
+dummy_gph.GlobalPlugin = _DummyGlobalPlugin
+
+dummy_gui = MagicMock()
+dummy_gui.settingsDialogs.SettingsPanel = _DummySettingsPanel
+
 sys.modules['globalVars'] = MagicMock()
-sys.modules['globalPluginHandler'] = MagicMock()
+sys.modules['globalPluginHandler'] = dummy_gph
 sys.modules['logHandler'] = dummy_log_handler
 sys.modules['scriptHandler'] = MagicMock()
 sys.modules['api'] = MagicMock()
 sys.modules['ui'] = MagicMock()
 sys.modules['wx'] = MagicMock()
-sys.modules['gui'] = MagicMock()
+sys.modules['gui'] = dummy_gui
 sys.modules['speech'] = MagicMock()
 sys.modules['speech.types'] = MagicMock()
 sys.modules['speech.priorities'] = MagicMock()
