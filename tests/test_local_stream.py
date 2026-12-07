@@ -103,6 +103,7 @@ class _FakeStreamHTTPServer(http.server.ThreadingHTTPServer):
 		self.lock = threading.Lock()
 		self.stream_requests = 0
 		self.translate_requests = 0
+		self.stream_payloads = []
 		self.stream_status = 200
 		self.stream_lines = ["Primeira linha.", "Segunda linha."]
 		self.stream_done_only_text = None
@@ -151,6 +152,7 @@ class _FakeStreamHandler(http.server.BaseHTTPRequestHandler):
 		if self.path == "/v1/translate/stream":
 			with self.server.lock:
 				self.server.stream_requests += 1
+				self.server.stream_payloads.append(dict(data))
 				status = self.server.stream_status
 				lines = list(self.server.stream_lines)
 				done_only_text = self.server.stream_done_only_text
@@ -615,19 +617,30 @@ class TestLocalStreamAddonIntegration(unittest.TestCase):
 		)
 
 	def test_speech_sequence_with_commands_stays_synchronous_and_preserves_order(self):
-		class _FakeIndexCommand:
+		class IndexCommand:
 			def __init__(self, index):
 				self.index = index
 
-		class _FakeCallbackCommand:
+		class CallbackCommand:
 			pass
 
-		idx1 = _FakeIndexCommand(1)
-		cb = _FakeCallbackCommand()
-		idx2 = _FakeIndexCommand(2)
+		class BeepCommand:
+			def __init__(self, hz=440, length=50):
+				self.hz = hz
+				self.length = length
+
+		class WaveFileCommand:
+			def __init__(self, file_name="click.wav"):
+				self.fileName = file_name
+
+		idx1 = IndexCommand(1)
+		cb = CallbackCommand()
+		beep = BeepCommand(880, 40)
+		wave = WaveFileCommand("notify.wav")
+		idx2 = IndexCommand(2)
 
 		with patch.object(self.pkg.mtranslate, "translate") as mock_google:
-			self.pkg.speak([idx1, "First segment.", cb, "Second segment.", idx2])
+			self.pkg.speak([idx1, "First segment.", cb, beep, "Second segment.", wave, idx2])
 			mock_google.assert_not_called()
 
 		self.assertEqual(self.server.stream_requests, 0)
@@ -635,7 +648,135 @@ class TestLocalStreamAddonIntegration(unittest.TestCase):
 		self.assertEqual(len(self.spoken_sequences), 1)
 		self.assertEqual(
 			self.spoken_sequences[0],
-			[idx1, "[pt] First segment.", cb, "[pt] Second segment.", idx2],
+			[idx1, "[pt] First segment.", cb, beep, "[pt] Second segment.", wave, idx2],
+		)
+
+	def test_speech_sequence_with_lightweight_commands_uses_stream_and_populates_cache(self):
+		class LangChangeCommand:
+			def __init__(self, lang):
+				self.lang = lang
+
+		class BreakCommand:
+			def __init__(self, time_ms=50):
+				self.time = time_ms
+
+		class PitchCommand:
+			def __init__(self, offset=10):
+				self.offset = offset
+
+		class CharacterModeCommand:
+			def __init__(self, state=False):
+				self.state = state
+
+		class EndUtteranceCommand:
+			pass
+
+		# Case 1: Typical NVDA speech sequence with lightweight wrapper commands around multiline text
+		self.server.stream_lines = ["Primeira frase aqui.", "Segunda frase aqui."]
+		seq_single_block = [
+			LangChangeCommand("en"),
+			PitchCommand(5),
+			CharacterModeCommand(False),
+			"First sentence here.\nSecond sentence here.",
+			BreakCommand(50),
+			EndUtteranceCommand(),
+		]
+		with patch.object(self.pkg.mtranslate, "translate") as mock_google:
+			self.pkg.speak(seq_single_block)
+			mock_google.assert_not_called()
+
+		self.assertEqual(self.server.stream_requests, 1)
+		self.assertEqual(self.server.translate_requests, 0)
+		self.assertEqual(
+			self.spoken_sequences,
+			[["Primeira frase aqui."], ["Segunda frase aqui."]],
+		)
+		self.assertEqual(len(self.server.stream_payloads), 1)
+		sent_text_1 = self.server.stream_payloads[0].get("query.text", "")
+		self.assertIn("First sentence here.", sent_text_1)
+		self.assertIn("Second sentence here.", sent_text_1)
+		app_cache = self.pkg._translationCache.get("testapp", {})
+		self.assertEqual(
+			app_cache.get(sent_text_1),
+			"Primeira frase aqui.\nSegunda frase aqui.",
+		)
+
+		# Case 2: Multiple text chunks separated by lightweight BreakCommand
+		self.spoken_sequences.clear()
+		self.server.stream_lines = ["Normalizacao de URL de stream funciona de forma limpa."]
+		seq_split_chunks = [
+			"Stream ",
+			BreakCommand(20),
+			"URL normalization works cleanly.",
+			EndUtteranceCommand(),
+		]
+		with patch.object(self.pkg.mtranslate, "translate") as mock_google:
+			self.pkg.speak(seq_split_chunks)
+			mock_google.assert_not_called()
+
+		self.assertEqual(self.server.stream_requests, 2)
+		self.assertEqual(self.server.translate_requests, 0)
+		self.assertEqual(
+			self.spoken_sequences,
+			[["Normalizacao de URL de stream funciona de forma limpa."]],
+		)
+		self.assertEqual(len(self.server.stream_payloads), 2)
+		sent_text_2 = self.server.stream_payloads[1].get("query.text", "")
+		self.assertIn("Stream", sent_text_2)
+		self.assertIn("URL normalization works cleanly.", sent_text_2)
+		app_cache = self.pkg._translationCache.get("testapp", {})
+		self.assertEqual(
+			app_cache.get(sent_text_2),
+			"Normalizacao de URL de stream funciona de forma limpa.",
+		)
+
+	def test_stream_logs_diagnostic_info_entry_on_completion_and_cache_hit(self):
+		# Streaming completion log (non-cached incremental lines)
+		self.server.stream_lines = ["Linha um.", "Linha dois."]
+
+		with patch.object(self.pkg.logHandler.log, "info", new=MagicMock()) as mock_info, patch.object(
+			self.pkg.mtranslate, "translate"
+		) as mock_google:
+			self.pkg.speak(["Line one.\nLine two."])
+			mock_google.assert_not_called()
+
+			info_messages = [
+				call.args[0] if call.args else ""
+				for call in mock_info.call_args_list
+			]
+		stream_logs = [msg for msg in info_messages if "Translate stream:" in str(msg)]
+		self.assertTrue(
+			stream_logs,
+			f"Expected INFO log containing 'Translate stream:', got: {info_messages!r}",
+		)
+		self.assertTrue(
+			any("ms" in str(msg) or "Line one." in str(msg) for msg in stream_logs),
+			f"Expected timing or snippet details in stream INFO log, got: {stream_logs!r}",
+		)
+
+		# Streaming server-side cache hit log (done-only with cached=True)
+		self.server.reset_state()
+		self.server.stream_done_only_text = "Medicoes cientificas"
+		self.server.stream_done_cached = True
+
+		with patch.object(self.pkg.logHandler.log, "info", new=MagicMock()) as mock_info, patch.object(
+			self.pkg.mtranslate, "translate"
+		) as mock_google:
+			self.pkg.speak(["Scientific measurements log check"])
+			mock_google.assert_not_called()
+
+			cached_info_messages = [
+				call.args[0] if call.args else ""
+				for call in mock_info.call_args_list
+			]
+		cached_stream_logs = [msg for msg in cached_info_messages if "Translate stream:" in str(msg)]
+		self.assertTrue(
+			cached_stream_logs,
+			f"Expected INFO log containing 'Translate stream:' for cached done event, got: {cached_info_messages!r}",
+		)
+		self.assertTrue(
+			any("cached" in str(msg).lower() for msg in cached_stream_logs),
+			f"Expected 'cached' status in stream INFO log, got: {cached_stream_logs!r}",
 		)
 
 	def test_non_local_engine_never_calls_local_stream(self):
@@ -655,7 +796,7 @@ class TestLocalStreamAddonIntegration(unittest.TestCase):
 		self.assertEqual(self.spoken_sequences, [["Traducao Google"]])
 
 	def test_configured_stream_url_works_for_both_sync_and_stream_paths(self):
-		class _FakeIndexCommand:
+		class IndexCommand:
 			def __init__(self, index):
 				self.index = index
 
@@ -667,7 +808,7 @@ class TestLocalStreamAddonIntegration(unittest.TestCase):
 			stream_configured_url,
 		)
 
-		idx = _FakeIndexCommand(7)
+		idx = IndexCommand(7)
 		with patch.object(self.pkg.mtranslate, "translate") as mock_google:
 			self.pkg.speak([idx, "Command bound text."])
 			mock_google.assert_not_called()

@@ -90,6 +90,7 @@ _streamLock = threading.Lock()
 _streamGeneration = 0
 _activeStreamHandle = None
 _streamDispatch = None
+_STREAM_BLOCKING_COMMANDS = frozenset({"IndexCommand", "CallbackCommand", "BeepCommand", "WaveFileCommand"})
 
 
 
@@ -436,14 +437,32 @@ def cancelSpeech(*args, **kwargs):
         return None
 
 
+def _join_stream_text_items(text_items):
+        if len(text_items) == 1:
+                return text_items[0]
+        parts = []
+        for item in text_items:
+                if not item:
+                        continue
+                if parts and not parts[-1][-1].isspace() and not item[0].isspace():
+                        parts.append("\n")
+                parts.append(item)
+        return "".join(parts)
+
+
 def _try_stream_local_speak(speechSequence, *args, **kwargs):
         global _activeStreamHandle, _lastTranslatedText
         if _gpObject is None or config.conf["translate"]["engine"] != ENGINE_LOCAL:
                 return False
         seq_items = list(speechSequence)
-        if not seq_items or not all(isinstance(item, str) for item in seq_items):
+        if not seq_items:
                 return False
-        source_text = "\n".join(seq_items) if len(seq_items) > 1 else seq_items[0]
+        if any(not isinstance(item, str) and type(item).__name__ in _STREAM_BLOCKING_COMMANDS for item in seq_items):
+                return False
+        text_items = [item for item in seq_items if isinstance(item, str)]
+        if not text_items:
+                return False
+        source_text = _join_stream_text_items(text_items)
 
         target_lang = config.conf["translate"]["localTargetLang"] or _gpObject.language
         appName = _get_current_app_name()
@@ -476,6 +495,8 @@ def _try_stream_local_speak(speechSequence, *args, **kwargs):
         def on_line(line_text):
                 _dispatch_stream_chunk(generation_id, line_text, *args, **kwargs)
 
+        import time
+        t0 = time.monotonic()
         try:
                 result = local_stream.stream_translate(
                         source_text,
@@ -492,6 +513,7 @@ def _try_stream_local_speak(speechSequence, *args, **kwargs):
                                 _activeStreamHandle = None
 
         if result.completed and not result.aborted:
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
                 with _streamLock:
                         still_current = generation_id == _streamGeneration
                 if still_current and result.text and result.text.strip():
@@ -499,6 +521,9 @@ def _try_stream_local_speak(speechSequence, *args, **kwargs):
                                 _dispatch_stream_chunk(generation_id, result.text, *args, **kwargs)
                         _lastTranslatedText = result.text
                         update_cache(appTable, source_text, result.text)
+                logHandler.log.info(
+                        f"Translate stream: {elapsed_ms:.1f}ms (cached={result.cached}) for text: {source_text[:60]!r}"
+                )
                 return True
         if result.aborted or result.emitted_any:
                 return True
