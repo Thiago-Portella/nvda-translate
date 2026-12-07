@@ -78,6 +78,7 @@ def _install_nvda_stubs():
 			pass
 
 		speech_types.SpeechSequence = _DummySpeechSequence
+	return speech_types.SpeechSequence
 
 
 def _load_local_stream_module():
@@ -429,7 +430,7 @@ class TestLocalStreamAddonIntegration(unittest.TestCase):
 		self.local_stream.reset_stream_support_cache()
 		self.pkg.local_server.close_connections()
 
-		self.pkg._translationCache = {}
+		self.pkg._translationCache.clear()
 		self.pkg._enableTranslation = True
 		self.pkg._lastTranslatedText = None
 		self.pkg._gpObject = MagicMock()
@@ -441,6 +442,9 @@ class TestLocalStreamAddonIntegration(unittest.TestCase):
 		self.pkg.config.conf["translate"]["timeout"] = 3
 
 		self.spoken_sequences = []
+		self._orig_speech_sequence = getattr(self.pkg, "SpeechSequence", None)
+		speech_seq_cls = _install_nvda_stubs()
+		self.pkg.SpeechSequence = speech_seq_cls
 		self._orig_nvda_speak = self.pkg._nvdaSpeak
 		self.pkg._nvdaSpeak = lambda seq, *args, **kwargs: self.spoken_sequences.append(list(seq))
 		self._orig_nvda_cancel = getattr(self.pkg, "_nvdaCancelSpeech", None)
@@ -452,6 +456,7 @@ class TestLocalStreamAddonIntegration(unittest.TestCase):
 		self.server.release_second_line.set()
 		self.server.release_done_only.set()
 		if hasattr(self, "pkg"):
+			self.pkg.SpeechSequence = self._orig_speech_sequence
 			self.pkg._nvdaSpeak = self._orig_nvda_speak
 			if hasattr(self.pkg, "_nvdaCancelSpeech"):
 				self.pkg._nvdaCancelSpeech = self._orig_nvda_cancel

@@ -50,8 +50,14 @@ sys.modules['api'] = MagicMock()
 sys.modules['ui'] = MagicMock()
 sys.modules['wx'] = MagicMock()
 sys.modules['gui'] = dummy_gui
+class _DummySpeechSequence(list):
+    pass
+
+dummy_speech_types = MagicMock()
+dummy_speech_types.SpeechSequence = _DummySpeechSequence
+
 sys.modules['speech'] = MagicMock()
-sys.modules['speech.types'] = MagicMock()
+sys.modules['speech.types'] = dummy_speech_types
 sys.modules['speech.priorities'] = MagicMock()
 sys.modules['addonHandler'] = MagicMock()
 sys.modules['languageHandler'] = MagicMock()
@@ -98,12 +104,13 @@ class TestAddonSuite(unittest.TestCase):
 
     def setUp(self):
         # Clear translation cache before each test
-        _translationCache.clear()
+        translate_module._translationCache.clear()
         dummy_log_handler.log.logs.clear()
         # Enable translation in the mocked module
         translate_module._enableTranslation = True
         translate_module._gpObject = MagicMock()
         translate_module._gpObject.language = "ar"
+        translate_module.config.conf["translate"]["engine"] = "google"
         translate_module.config.conf["translate"]["localTargetLang"] = "ar"
 
     def test_normalize_placeholders(self):
