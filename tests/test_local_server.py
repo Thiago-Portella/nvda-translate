@@ -154,6 +154,14 @@ class TestLocalServerAdapter(unittest.TestCase):
 			"http://127.0.0.1:11888/v1/translate",
 		)
 		self.assertEqual(
+			local_server.normalize_endpoint_url("http://127.0.0.1:11888/v1/translate/stream"),
+			"http://127.0.0.1:11888/v1/translate",
+		)
+		self.assertEqual(
+			local_server.normalize_endpoint_url("http://127.0.0.1:11888/v1/translate/stream/"),
+			"http://127.0.0.1:11888/v1/translate",
+		)
+		self.assertEqual(
 			local_server.normalize_endpoint_url("http://127.0.0.1:11888/translate_a/single"),
 			"http://127.0.0.1:11888/translate_a/single",
 		)
@@ -200,6 +208,17 @@ class TestLocalServerAdapter(unittest.TestCase):
 
 		self.assertEqual(self.server.request_count, 3)
 		self.assertEqual(len(self.server.connection_ids), 1)
+
+	def test_translate_normalizes_configured_stream_url_to_sync_endpoint(self):
+		res = local_server.translate(
+			"Scientific measurements",
+			to_language="pt",
+			from_language="en",
+			url=f"{self.base_url}/v1/translate/stream",
+			timeout=3.0,
+		)
+		self.assertEqual(res, "[pt] Scientific measurements")
+		self.assertEqual(self.server.request_count, 1)
 
 	def test_offline_and_http_errors_fail_fast_without_fallback(self):
 		closed_port = _get_unused_port()
@@ -351,6 +370,13 @@ class TestLocalServerAddonWiring(unittest.TestCase):
 		):
 			sys.modules.setdefault(mod_name, MagicMock())
 
+		speech_types = sys.modules["speech.types"]
+		if not isinstance(getattr(speech_types, "SpeechSequence", None), type):
+			class _DummySpeechSequence(list):
+				pass
+
+			speech_types.SpeechSequence = _DummySpeechSequence
+
 		import globalPlugins.translate as translate_pkg
 
 		cls.translate_pkg = translate_pkg
@@ -448,6 +474,16 @@ class TestLocalServerAddonWiring(unittest.TestCase):
 			)
 
 		panel.localServerUrl.GetValue.return_value = "http://127.0.0.1:11888"
+		with patch.object(pkg.gui, "messageBox") as mock_msg:
+			self.assertTrue(panel.isValid())
+			mock_msg.assert_not_called()
+		panel.onSave()
+		self.assertEqual(
+			pkg.config.conf["translate"]["localServerUrl"],
+			"http://127.0.0.1:11888/v1/translate",
+		)
+
+		panel.localServerUrl.GetValue.return_value = "http://127.0.0.1:11888/v1/translate/stream"
 		with patch.object(pkg.gui, "messageBox") as mock_msg:
 			self.assertTrue(panel.isValid())
 			mock_msg.assert_not_called()

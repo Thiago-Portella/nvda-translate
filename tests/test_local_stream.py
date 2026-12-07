@@ -104,6 +104,11 @@ class _FakeStreamHTTPServer(http.server.ThreadingHTTPServer):
 		self.translate_requests = 0
 		self.stream_status = 200
 		self.stream_lines = ["Primeira linha.", "Segunda linha."]
+		self.stream_done_only_text = None
+		self.stream_done_cached = False
+		self.hold_before_done_only = False
+		self.done_only_started = threading.Event()
+		self.release_done_only = threading.Event()
 		self.first_line_sent = threading.Event()
 		self.release_second_line = threading.Event()
 		self.second_line_sent = threading.Event()
@@ -147,6 +152,9 @@ class _FakeStreamHandler(http.server.BaseHTTPRequestHandler):
 				self.server.stream_requests += 1
 				status = self.server.stream_status
 				lines = list(self.server.stream_lines)
+				done_only_text = self.server.stream_done_only_text
+				done_cached = self.server.stream_done_cached
+				hold_done_only = self.server.hold_before_done_only
 				hold_second = self.server.hold_before_second_line
 				hold_forever = self.server.hold_forever_after_first
 
@@ -161,6 +169,21 @@ class _FakeStreamHandler(http.server.BaseHTTPRequestHandler):
 			self.end_headers()
 
 			try:
+				if done_only_text is not None:
+					self.server.done_only_started.set()
+					if hold_done_only:
+						self.server.release_done_only.wait(timeout=3.0)
+					done_chunk = (
+						json.dumps(
+							{"event": "done", "cached": done_cached, "text": done_only_text},
+							ensure_ascii=False,
+						)
+						+ "\n"
+					)
+					self.wfile.write(done_chunk.encode("utf-8"))
+					self.wfile.flush()
+					return
+
 				if lines:
 					first_chunk = json.dumps({"event": "line", "text": lines[0]}, ensure_ascii=False) + "\n"
 					self.wfile.write(first_chunk.encode("utf-8"))
@@ -210,6 +233,7 @@ class TestLocalStreamAdapter(unittest.TestCase):
 	def tearDownClass(cls):
 		cls.server.close_gate.set()
 		cls.server.release_second_line.set()
+		cls.server.release_done_only.set()
 		cls.server.shutdown()
 		cls.server.server_close()
 		cls.thread.join(timeout=2.0)
@@ -222,6 +246,7 @@ class TestLocalStreamAdapter(unittest.TestCase):
 	def tearDown(self):
 		self.server.close_gate.set()
 		self.server.release_second_line.set()
+		self.server.release_done_only.set()
 		if hasattr(self, "local_stream"):
 			self.local_stream.reset_stream_support_cache()
 
@@ -392,6 +417,7 @@ class TestLocalStreamAddonIntegration(unittest.TestCase):
 	def tearDownClass(cls):
 		cls.server.close_gate.set()
 		cls.server.release_second_line.set()
+		cls.server.release_done_only.set()
 		cls.server.shutdown()
 		cls.server.server_close()
 		cls.thread.join(timeout=2.0)
@@ -424,6 +450,7 @@ class TestLocalStreamAddonIntegration(unittest.TestCase):
 	def tearDown(self):
 		self.server.close_gate.set()
 		self.server.release_second_line.set()
+		self.server.release_done_only.set()
 		if hasattr(self, "pkg"):
 			self.pkg._nvdaSpeak = self._orig_nvda_speak
 			if hasattr(self.pkg, "_nvdaCancelSpeech"):
@@ -621,6 +648,81 @@ class TestLocalStreamAddonIntegration(unittest.TestCase):
 		self.assertEqual(self.server.stream_requests, 0)
 		self.assertEqual(self.server.translate_requests, 0)
 		self.assertEqual(self.spoken_sequences, [["Traducao Google"]])
+
+	def test_configured_stream_url_works_for_both_sync_and_stream_paths(self):
+		class _FakeIndexCommand:
+			def __init__(self, index):
+				self.index = index
+
+		stream_configured_url = f"{self.base_url}/v1/translate/stream"
+		self.pkg.config.conf["translate"]["localServerUrl"] = stream_configured_url
+
+		self.assertEqual(
+			self.local_stream.derive_stream_url(stream_configured_url),
+			stream_configured_url,
+		)
+
+		idx = _FakeIndexCommand(7)
+		with patch.object(self.pkg.mtranslate, "translate") as mock_google:
+			self.pkg.speak([idx, "Command bound text."])
+			mock_google.assert_not_called()
+
+		self.assertEqual(self.server.stream_requests, 0)
+		self.assertEqual(self.server.translate_requests, 1)
+		self.assertEqual(self.spoken_sequences, [[idx, "[pt] Command bound text."]])
+
+		self.assertEqual(
+			self.pkg.local_server.normalize_endpoint_url(stream_configured_url),
+			f"{self.base_url}/v1/translate",
+		)
+
+		self.server.stream_lines = ["Texto via stream configurado."]
+		with patch.object(self.pkg.mtranslate, "translate") as mock_google:
+			self.pkg.speak(["Plain text over configured stream URL."])
+			mock_google.assert_not_called()
+
+		self.assertEqual(self.server.stream_requests, 1)
+		self.assertEqual(self.server.translate_requests, 1)
+		self.assertEqual(self.spoken_sequences[-1], ["Texto via stream configurado."])
+
+	def test_stream_done_only_cache_hit_speaks_updates_last_text_and_cache(self):
+		self.server.stream_done_only_text = "Medições científicas"
+		self.server.stream_done_cached = True
+
+		source_text = "Scientific measurements"
+		with patch.object(self.pkg.mtranslate, "translate") as mock_google:
+			self.pkg.speak([source_text])
+			mock_google.assert_not_called()
+
+		self.assertEqual(self.server.stream_requests, 1)
+		self.assertEqual(self.server.translate_requests, 0)
+		self.assertEqual(self.spoken_sequences, [["Medições científicas"]])
+		self.assertEqual(self.pkg._lastTranslatedText, "Medições científicas")
+		app_cache = self.pkg._translationCache.get("testapp", {})
+		self.assertEqual(app_cache.get(source_text), "Medições científicas")
+
+	def test_stream_done_only_cache_hit_respects_prior_cancel_speech(self):
+		self.server.stream_done_only_text = "Medições científicas"
+		self.server.stream_done_cached = True
+		self.server.hold_before_done_only = True
+
+		source_text = "Scientific measurements cancelled"
+		worker = threading.Thread(target=self.pkg.speak, args=([source_text],), daemon=True)
+		worker.start()
+
+		self.assertTrue(
+			self.server.done_only_started.wait(timeout=1.5),
+			"Stream request did not reach fake server.",
+		)
+		self.pkg.cancelSpeech()
+		self.server.release_done_only.set()
+		worker.join(timeout=1.5)
+
+		self.assertFalse(worker.is_alive())
+		self.assertEqual(self.spoken_sequences, [])
+		self.assertIsNone(self.pkg._lastTranslatedText)
+		app_cache = self.pkg._translationCache.get("testapp", {})
+		self.assertNotIn(source_text, app_cache)
 
 
 if __name__ == "__main__":

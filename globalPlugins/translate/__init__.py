@@ -495,6 +495,8 @@ def _try_stream_local_speak(speechSequence, *args, **kwargs):
                 with _streamLock:
                         still_current = generation_id == _streamGeneration
                 if still_current and result.text and result.text.strip():
+                        if not result.emitted_any:
+                                _dispatch_stream_chunk(generation_id, result.text, *args, **kwargs)
                         _lastTranslatedText = result.text
                         update_cache(appTable, source_text, result.text)
                 return True

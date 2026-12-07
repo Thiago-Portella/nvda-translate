@@ -29,6 +29,8 @@ def normalize_endpoint_url(raw_url: str) -> str:
 		raise ValueError("Endpoint URL must include a non-empty host.")
 
 	path = parsed.path if parsed.path and parsed.path != "/" else _DEFAULT_PATH
+	if path.rstrip("/").endswith("/v1/translate/stream"):
+		path = _DEFAULT_PATH
 	normalized = parsed._replace(path=path, params="", query="", fragment="")
 	return urllib.parse.urlunparse(normalized)
 
