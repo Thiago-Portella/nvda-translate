@@ -21,6 +21,7 @@ import gemini_api
 import bing_api
 import openrouter_api
 from . import local_server
+from . import local_stream
 import addonHandler, languageHandler
 
 addonHandler.initTranslation()
@@ -78,12 +79,17 @@ def update_cache(appTable, key, value):
                         _cacheModified = True
 
 _nvdaSpeak = None
+_nvdaCancelSpeech = None
 _gpObject = None
 _lastError = 0
 _enableTranslation = False
 _lastTranslatedText = None
 _lastTranslatedTextTime = 0
 _localTranslateWarningShown = False
+_streamLock = threading.Lock()
+_streamGeneration = 0
+_activeStreamHandle = None
+_streamDispatch = None
 
 
 
@@ -364,11 +370,147 @@ def translate(text):
 
 
 
+def _get_current_app_name():
+        try:
+                return globalVars.focusObject.appModule.appName
+        except Exception as exc:
+                logHandler.log.debug("Falling back to global app cache key: %s" % exc)
+                return "__global__"
+
+
+def _line_needs_remote_translation(line, appTable, target_lang):
+        stripped = line.strip()
+        if not stripped or not any(c.isalpha() for c in stripped):
+                return False
+        letters = [c for c in stripped if c.isalpha()]
+        if len(letters) == 1 and letters[0].isascii():
+                return False
+        if is_already_target_language(stripped, target_lang):
+                return False
+        return appTable.get(line, None) is None
+
+
+def _text_needs_remote_translation(text, appTable, target_lang):
+        if not text or not text.strip():
+                return False
+        if appTable.get(text, None) is not None:
+                return False
+        return any(_line_needs_remote_translation(line, appTable, target_lang) for line in text.splitlines())
+
+
+def _dispatch_stream_chunk(generation_id, line_text, *args, **kwargs):
+        def _emit():
+                global _lastTranslatedText
+                with _streamLock:
+                        if generation_id != _streamGeneration:
+                                return
+                _lastTranslatedText = line_text
+                _nvdaSpeak(SpeechSequence([line_text]), *args, **kwargs)
+
+        if _streamDispatch is not None:
+                _streamDispatch(_emit)
+                return
+        # Only defer to wx.CallAfter when a real wx app exists and we are off the UI thread.
+        wx_app = getattr(wx, "GetApp", None)
+        wx_is_main = getattr(wx, "IsMainThread", None)
+        wx_call_after = getattr(wx, "CallAfter", None)
+        if callable(wx_app) and callable(wx_is_main) and callable(wx_call_after):
+                app_instance = wx_app()
+                if app_instance is not None and type(app_instance).__module__.startswith("wx") and not wx_is_main():
+                        wx_call_after(_emit)
+                        return
+        _emit()
+
+
+def cancelSpeech(*args, **kwargs):
+        global _streamGeneration, _activeStreamHandle
+        with _streamLock:
+                _streamGeneration += 1
+                handle = _activeStreamHandle
+                _activeStreamHandle = None
+        if handle is not None:
+                handle.abort()
+        local_stream.abort_active_streams()
+        if _nvdaCancelSpeech is not None:
+                return _nvdaCancelSpeech(*args, **kwargs)
+        return None
+
+
+def _try_stream_local_speak(speechSequence, *args, **kwargs):
+        global _activeStreamHandle, _lastTranslatedText
+        if _gpObject is None or config.conf["translate"]["engine"] != ENGINE_LOCAL:
+                return False
+        seq_items = list(speechSequence)
+        if not seq_items or not all(isinstance(item, str) for item in seq_items):
+                return False
+        source_text = "\n".join(seq_items) if len(seq_items) > 1 else seq_items[0]
+
+        target_lang = config.conf["translate"]["localTargetLang"] or _gpObject.language
+        appName = _get_current_app_name()
+        appTable = _translationCache.get(appName)
+        if appTable is None:
+                appTable = {}
+                _translationCache[appName] = appTable
+
+        if not _text_needs_remote_translation(source_text, appTable, target_lang):
+                return False
+
+        raw_url = config.conf["translate"]["localServerUrl"]
+        if not local_stream.is_stream_supported(raw_url):
+                return False
+
+        try:
+                timeout = float(config.conf["translate"]["timeout"])
+        except Exception as exc:
+                logHandler.log.debug("Invalid local stream timeout config; defaulting to 5s: %s" % exc)
+                timeout = 5.0
+
+        handle = local_stream.StreamCancelHandle()
+        with _streamLock:
+                generation_id = _streamGeneration
+                prev_handle = _activeStreamHandle
+                _activeStreamHandle = handle
+        if prev_handle is not None:
+                prev_handle.abort()
+
+        def on_line(line_text):
+                _dispatch_stream_chunk(generation_id, line_text, *args, **kwargs)
+
+        try:
+                result = local_stream.stream_translate(
+                        source_text,
+                        to_language=target_lang,
+                        from_language="auto",
+                        url=raw_url,
+                        timeout=timeout,
+                        on_line=on_line,
+                        cancel_handle=handle,
+                )
+        finally:
+                with _streamLock:
+                        if _activeStreamHandle is handle:
+                                _activeStreamHandle = None
+
+        if result.completed and not result.aborted:
+                with _streamLock:
+                        still_current = generation_id == _streamGeneration
+                if still_current and result.text and result.text.strip():
+                        _lastTranslatedText = result.text
+                        update_cache(appTable, source_text, result.text)
+                return True
+        if result.aborted or result.emitted_any:
+                return True
+        # Fall back to synchronous /v1/translate only when nothing was spoken yet.
+        return False
+
+
 def speak(speechSequence, *args, **kwargs):
         global _enableTranslation, _lastTranslatedText
 
         if _enableTranslation is False:
                 return _nvdaSpeak(speechSequence, *args, **kwargs)
+        if _try_stream_local_speak(speechSequence, *args, **kwargs):
+                return None
         newSpeechSequence = []
         for val in speechSequence:
                 if isinstance(val, str):
@@ -920,7 +1062,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 if version is None:
                         version = 'unknown'
                 logHandler.log.info("Translate (%s) initialized, translating to %s" %(version, self.language))
-                global _nvdaSpeak
+                global _nvdaSpeak, _nvdaCancelSpeech
                 try:
                         import speech.speech as speech_module
                 except ImportError:
@@ -929,6 +1071,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                 _nvdaSpeak = speech_module.speak
                 speech_module.speak = speak
                 speech.speak = speak
+                _nvdaCancelSpeech = getattr(speech_module, "cancelSpeech", None) or getattr(speech, "cancelSpeech", None)
+                if _nvdaCancelSpeech is not None:
+                        speech_module.cancelSpeech = cancelSpeech
+                        speech.cancelSpeech = cancelSpeech
 
                 # Patch sayAll to support translation during continuous reading
                 try:
@@ -957,7 +1103,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                                         logHandler.log.error("Failed to auto-save translation cache: %s" % e)
 
         def terminate(self):
-                global _nvdaSpeak
+                global _nvdaSpeak, _nvdaCancelSpeech
                 try:
                         import speech.speech as speech_module
                 except ImportError:
@@ -972,6 +1118,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
                                         speech_sayAll.SayAllHandler.speechWithoutPausesInstance.speak = _nvdaSpeak
                         except Exception as e:
                                 logHandler.log.debug("Failed to restore sayAll speak hook: %s" % e)
+                if _nvdaCancelSpeech is not None:
+                        speech_module.cancelSpeech = _nvdaCancelSpeech
+                        speech.cancelSpeech = _nvdaCancelSpeech
+                        _nvdaCancelSpeech = None
                 self._autoSaveRunning = False
                 local_server.close_connections()
                 self.saveLocalCache()

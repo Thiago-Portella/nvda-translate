@@ -178,6 +178,12 @@ _manager = LocalServerConnectionManager()
 
 def close_connections() -> None:
 	_manager.close_all()
+	try:
+		from . import local_stream
+	except ImportError as exc:
+		_LOGGER.debug("Skipping local_stream cleanup outside package context: %s", exc)
+		return
+	local_stream.abort_active_streams()
 
 
 def translate(text: str, to_language: str = "auto", from_language: str = "auto", url: str = DEFAULT_LOCAL_SERVER_URL, timeout: float = 10.0) -> str:
